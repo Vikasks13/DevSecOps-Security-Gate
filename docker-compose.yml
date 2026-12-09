@@ -1,0 +1,30 @@
+services:
+  semgrep:
+    image: semgrep/semgrep:latest
+    volumes:
+      - .:/src
+    working_dir: /src
+    command: >
+      semgrep scan
+      --config=p/owasp-top-ten
+      --json
+      --output=/src/reports/semgrep-report.json
+      /src/app/secure_sample.py /src/scripts
+
+  trufflehog:
+    image: trufflesecurity/trufflehog:latest
+    volumes:
+      - .:/pwd
+    command: >
+      filesystem /pwd/app/secure_sample.py /pwd/scripts
+      --json
+      --no-update
+
+  gatekeeper:
+    build: .
+    volumes:
+      - ./reports:/workspace/reports
+    command: >
+      --semgrep /workspace/reports/semgrep-report.json
+      --trufflehog /workspace/reports/trufflehog-report.json
+      --summary-file /workspace/reports/summary.md

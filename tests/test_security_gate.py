@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 import pytest
 from scripts.security_gate import (
+    PR_COMMENT_MARKER,
     Finding,
+    deduplicate_findings,
     evaluate_policy,
     generate_console_summary,
     generate_markdown_summary,
@@ -19,6 +21,8 @@ from scripts.security_gate import (
     normalize_severity,
     parse_pip_audit_report,
     parse_semgrep_report,
+    parse_trufflehog_report,
+    post_pr_comment,
 )
 
 
@@ -201,3 +205,99 @@ def test_markdown_summary_generation(tmp_dir: Path):
     assert summary_path.exists()
     content = summary_path.read_text(encoding="utf-8")
     assert "hardcoded-jwt" in content
+
+
+def test_trufflehog_ndjson_parsing_and_masking(tmp_dir: Path):
+    th_file = tmp_dir / "trufflehog.json"
+    line1 = json.dumps(
+        {
+            "DetectorName": "AWS",
+            "Verified": True,
+            "Raw": "AKIAIOSFODNN7EXAMPLE",
+            "SourceMetadata": {"Data": {"Filesystem": {"file": "app/vulnerable_sample.py", "line": 13}}},
+        }
+    )
+    line2 = json.dumps(
+        {
+            "DetectorName": "Stripe",
+            "Verified": False,
+            "Redacted": "sk_live_****cdef",
+            "SourceMetadata": {"Data": {"Git": {"file": "app/vulnerable_sample.py", "line": 12}}},
+        }
+    )
+    th_file.write_text(f"{line1}\n{line2}\n", encoding="utf-8")
+
+    findings = parse_trufflehog_report(th_file)
+    assert len(findings) == 2
+    assert findings[0].tool == "TruffleHog"
+    assert findings[0].severity == "CRITICAL"
+    assert findings[0].location == "app/vulnerable_sample.py:13"
+    assert "AKIAIOSFODNN7EXAMPLE" not in findings[0].message
+    assert findings[1].severity == "HIGH"
+    assert "sk_live_****cdef" in findings[1].message
+
+    assert main(["--trufflehog", str(th_file)]) == 1
+
+
+def test_duplicate_warning_filtering():
+    findings = [
+        Finding("Semgrep", "sql-injection", "MEDIUM", "SQLi warning", "app/vulnerable_sample.py:32"),
+        Finding("Semgrep (SARIF)", "sql-injection", "HIGH", "SQLi warning", "./app/vulnerable_sample.py:32"),
+        Finding("TruffleHog", "trufflehog.aws", "CRITICAL", "AWS secret", "app/vulnerable_sample.py:13"),
+        Finding("TruffleHog", "trufflehog.aws", "CRITICAL", "AWS secret", "app/vulnerable_sample.py:13"),
+    ]
+    deduped, removed = deduplicate_findings(findings)
+    assert removed == 2
+    assert len(deduped) == 2
+    assert deduped[0].severity == "CRITICAL"
+    assert deduped[1].severity == "HIGH"
+
+    result = evaluate_policy(findings)
+    assert result.duplicates_filtered == 2
+    md = generate_markdown_summary(result)
+    assert "Filtered **2** duplicate warning(s)" in md
+
+
+def test_post_pr_comment_creates_and_updates(monkeypatch):
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, payload, status=200):
+            self._payload = json.dumps(payload).encode("utf-8")
+            self.status = status
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # Case 1: No existing marker comment -> POST
+    def fake_urlopen_post(req, timeout=10):
+        calls.append((req.get_method(), req.full_url, req.data))
+        if req.get_method() == "GET":
+            return _FakeResp([])
+        return _FakeResp({"id": 99}, status=201)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_post)
+    ok = post_pr_comment("## Summary", repo="Vikasks13/DevSecOps-Security-Gate", pr_number=7, token="tok")
+    assert ok is True
+    assert [c[0] for c in calls] == ["GET", "POST"]
+
+    # Case 2: Existing marker comment -> PATCH
+    calls.clear()
+
+    def fake_urlopen_patch(req, timeout=10):
+        calls.append((req.get_method(), req.full_url, req.data))
+        if req.get_method() == "GET":
+            return _FakeResp([{"id": 555, "body": f"{PR_COMMENT_MARKER}\nOld summary"}])
+        return _FakeResp({"id": 555}, status=200)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_patch)
+    ok2 = post_pr_comment("## Updated", repo="Vikasks13/DevSecOps-Security-Gate", pr_number=7, token="tok")
+    assert ok2 is True
+    assert [c[0] for c in calls] == ["GET", "PATCH"]
+    assert calls[1][1].endswith("/issues/comments/555")

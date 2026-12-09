@@ -1,0 +1,130 @@
+name: DevSecOps Security Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  security-gate:
+    name: SAST, Secret Scan & Policy Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Test & Gate Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run Gatekeeper Unit Tests
+        run: pytest tests/test_security_gate.py -v
+
+      - name: Run Dockerized Semgrep SAST Scan
+        run: |
+          mkdir -p reports
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep:latest \
+              semgrep scan --config=p/owasp-top-ten --config=p/security-code-review \
+              --exclude="app/vulnerable_sample.py" \
+              --json --output=/src/reports/semgrep-report.json /src || true
+          else
+            docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep:latest \
+              semgrep scan --config=p/owasp-top-ten --config=p/security-code-review \
+              --json --output=/src/reports/semgrep-report.json /src/app/secure_sample.py /src/scripts || true
+          fi
+
+      - name: Run Dockerized TruffleHog Secret Scan
+        run: |
+          mkdir -p reports
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            docker run --rm -v "${{ github.workspace }}:/pwd" trufflesecurity/trufflehog:latest \
+              git file:///pwd --since-commit origin/main --json --no-update \
+              > reports/trufflehog-report.json || true
+          else
+            docker run --rm -v "${{ github.workspace }}:/pwd" trufflesecurity/trufflehog:latest \
+              filesystem /pwd/app/secure_sample.py /pwd/scripts --json --no-update \
+              > reports/trufflehog-report.json || true
+          fi
+
+      - name: Evaluate Policy Gate & Post PR Summary
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            EXTRA_ARGS="--post-pr-comment"
+          fi
+          python scripts/security_gate.py \
+            --semgrep reports/semgrep-report.json \
+            --trufflehog reports/trufflehog-report.json \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            $EXTRA_ARGS
+
+      - name: Upload Scan Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devsecops-scan-reports
+          path: reports/
+
+  verify-vulnerable-fixture-blocking:
+    name: Verify Gate Blocks Vulnerable Test Bed
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Test & SCA Toolchain
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Scan Vulnerable Test Bed (Dockerized Semgrep + TruffleHog + pip-audit)
+        run: |
+          mkdir -p reports
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep:latest \
+            semgrep scan --config=p/owasp-top-ten \
+            --json --output=/src/reports/semgrep-vuln.json /src/app/vulnerable_sample.py || true
+
+          docker run --rm -v "${{ github.workspace }}:/pwd" trufflesecurity/trufflehog:latest \
+            filesystem /pwd/app/vulnerable_sample.py --json --no-update \
+            > reports/trufflehog-vuln.json || true
+
+          pip-audit -r requirements.txt -f json -o reports/pip-audit-vuln.json || true
+
+      - name: Assert Policy Gate Blocks Build (Expect Exit Code 1)
+        run: |
+          set +e
+          python scripts/security_gate.py \
+            --semgrep reports/semgrep-vuln.json \
+            --trufflehog reports/trufflehog-vuln.json \
+            --pip-audit reports/pip-audit-vuln.json \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          GATE_EXIT=$?
+          set -e
+          echo "Gatekeeper exited with status: $GATE_EXIT"
+          if [ "$GATE_EXIT" -ne 1 ]; then
+            echo "ERROR: Expected gatekeeper to block vulnerable test bed with exit code 1!"
+            exit 1
+          fi
