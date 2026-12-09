@@ -104,7 +104,7 @@ jobs:
         run: |
           mkdir -p reports
           docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep:latest \
-            semgrep scan --config=p/owasp-top-ten \
+            semgrep scan --config=p/owasp-top-ten --config=p/security-code-review \
             --json --output=/src/reports/semgrep-vuln.json /src/app/vulnerable_sample.py || true
 
           docker run --rm -v "${{ github.workspace }}:/pwd" trufflesecurity/trufflehog:latest \
